@@ -84,6 +84,7 @@ _FLOAT_KEYS = (
     "GTSZ SMOOTH",
     "GTSZ SMAX",
     "GTSZ DREF",
+    "GTSZ ZMIN",  # jsasaki 2026-11-18: s5 (TB-FVCOM report 20261109 section 54.2)
 )
 _BOOL_KEYS = ("GTSZ MASK", "GTSZ SADAPT", "GTSZ LOWSIG", "GTSZ DYE_NOWALL")
 _FVEC_KEYS = ("GTSZ ZLEV", "GTSZ LOWFRAC", "BPG REF ZLEV")
@@ -199,6 +200,7 @@ _FLOAT_DEFAULTS = {
     "GTSZ SMOOTH": 0.0,
     "GTSZ SMAX": 0.0,
     "GTSZ DREF": 0.0,
+    "GTSZ ZMIN": 0.0,  # jsasaki 2026-11-18: s5
 }
 
 
@@ -214,7 +216,8 @@ def _get_float(path: Path, pairs: dict[str, str], key: str) -> float | None:
     # default; a decimal-less value EQUAL to that default therefore means the
     # same thing to both readers and is accepted (older files write
     # "GTSZ P1 = 2"); any other decimal-less value is rejected.
-    ok = typ == "float" or (key == "GTSZ DREF" and typ == "integer")
+    # jsasaki 2026-11-18: GTSZ ZMIN is re-scanned as an integer too (s5, mod_input.F)
+    ok = typ == "float" or (key in ("GTSZ DREF", "GTSZ ZMIN") and typ == "integer")
     if not ok and typ == "integer" and len(toks) == 1:
         try:
             ok = int(toks[0]) == _FLOAT_DEFAULTS[key]
@@ -458,6 +461,7 @@ def read_sigma_dat(path: str | Path) -> SigmaFile:
         smax = _get_float(path, pairs, "GTSZ SMAX")
         lowsig = _get_bool(path, pairs, "GTSZ LOWSIG")
         dref = _get_float(path, pairs, "GTSZ DREF")
+        zmin = _get_float(path, pairs, "GTSZ ZMIN")  # jsasaki 2026-11-18: s5
         k1v = 1 if k1 is None else k1
         lowfrac: tuple[float, ...] | None = None
         if lowsig and k1v < kb:
@@ -500,6 +504,7 @@ def read_sigma_dat(path: str | Path) -> SigmaFile:
             lowsig=bool(lowsig),
             smax=0.0 if smax is None else smax,
             dref=0.0 if dref is None else dref,
+            zmin=0.0 if zmin is None else zmin,  # jsasaki 2026-11-18: s5
             lowfrac=lowfrac or (),
             dye_nowall=bool(dye_nowall),
             bpg_ref_zlev=bpg,
@@ -647,6 +652,9 @@ def gtsz_to_lines(spec: GtszSpec, *, header_comment: str | None = None) -> list[
         # returns -3 against an FSCAL request, silently zeroing the cap
         # jsasaki 2026-11-05: review round 9 #5: exact, decimal-bearing (_ffmt)
         lines.append(f"GTSZ DREF = {_ffmt(spec.dref)}")
+    # jsasaki 2026-11-18: s5 -- written only when on (absent = off)
+    if spec.zmin > 0.0:
+        lines.append(f"GTSZ ZMIN = {_ffmt(spec.zmin)}")
     # jsasaki 2026-11-05: review round 7 #2: FVCOM ignores a one-value list
     # (a single lower-band layer has fraction 1 either way)
     if len(spec.lowfrac) >= 2:

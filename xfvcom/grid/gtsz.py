@@ -114,6 +114,10 @@ class GtszSpec:
     bpg_ref_zlev: tuple[
         float, ...
     ] = ()  #: ``BPG REF ZLEV`` (optional, RHO_PMEAN reference)
+    # jsasaki 2026-11-18: GTSZ ZMIN (TB-FVCOM report 20261109 section 54.2; FVCOM patch s5), last so positional use is unchanged
+    zmin: float = (
+        0.0  #: ``GTSZ ZMIN`` minimum non-band cell as a fraction of the local z-level spacing; 0 = off
+    )
 
     def __post_init__(self) -> None:
         if self.k2 is None:
@@ -248,6 +252,21 @@ class GtszSpec:
                     )
                 if abs(sum(self.lowfrac) - 1.0) > 1e-4:
                     raise ValueError("GtszSpec: GTSZ LOWFRAC fractions must sum to 1")
+        # ---> jsasaki 2026-11-18: GTSZ ZMIN guards (mod_setup.F SIGMA_GTSZ, s5)
+        if not (np.isfinite(self.zmin) and self.zmin >= 0.0):
+            raise ValueError("GtszSpec: GTSZ ZMIN must be finite and >= 0 (0 = off)")
+        if self.zmin > 0.0:
+            if not (self.sadapt and self.mask):
+                raise ValueError(
+                    "GtszSpec: GTSZ ZMIN > 0 requires GTSZ SADAPT=T and GTSZ MASK=T"
+                )
+            if self.lowsig:
+                raise ValueError(
+                    "GtszSpec: GTSZ ZMIN > 0 is not supported with GTSZ LOWSIG=T"
+                )
+            if not self.have_zband:
+                raise ValueError("GtszSpec: GTSZ ZMIN > 0 requires a z-band (NZ > 0)")
+        # <--- jsasaki 2026-11-18
         if self.sadapt:
             # mod_setup.F:1143-1146
             if not (self.mask or self.lowsig):
@@ -398,6 +417,23 @@ def build_column_sadapt(
     sband = sband_reshape(kb, k1, spec.base, p1=spec.p1, l1=spec.l1, l2=spec.l2)
     z: NDArray[np.float64] = np.empty(kb, dtype=np.float64)
     D = H + eta0
+    # ---> jsasaki 2026-11-18: GTSZ ZMIN (mod_setup.F GTSZ_ZMIN_COLUMN, s5): H_ref snaps
+    # to H when H - H_ref < f x (z spacing at the bed depth); a z-level is kept only if
+    # it lies below H_ref by more than f x (the layer above it) and above the bed by
+    # more than f x (the layer below it); thresholds floored at DZ_MIN_KBP.  f = 0
+    # leaves the old statements below untouched.
+    f = spec.zmin
+    if f > 0.0:
+        j = spec.nz + 1
+        for kz in range(1, spec.nz + 1):
+            if -zlev[kz - 1] >= H:
+                j = kz
+                break
+        j = min(j, spec.nz)
+        dzloc = -zlev[0] if j <= 1 else zlev[j - 2] - zlev[j - 1]
+        if (H - href) < f * dzloc:
+            href = H
+    # <--- jsasaki 2026-11-18
     sigref = -(href + eta0) / D
     sigref = max(sigref, -1.0 + kb * SMALL)  # leave room for the tail
     for k in range(1, k1 + 1):
@@ -405,6 +441,18 @@ def build_column_sadapt(
     kbed = k1
     for kz in range(1, spec.nz + 1):
         s4 = (zlev[kz - 1] - eta0) / D
+        # ---> jsasaki 2026-11-18: GTSZ ZMIN level thresholds (s5)
+        if f > 0.0:
+            dzt = zlev[kz - 2] - zlev[kz - 1] if kz > 1 else -zlev[0]
+            dzb = zlev[kz - 1] - zlev[kz] if kz < spec.nz else dzt
+            tt = max(DZ_MIN_KBP, f * dzt / H)
+            tb = max(DZ_MIN_KBP, f * dzb / H)
+            if (s4 < sigref - tt) and (s4 > -1.0 + tb):
+                kbed += 1
+                if kbed <= kb - 1:
+                    z[kbed - 1] = s4
+            continue
+        # <--- jsasaki 2026-11-18
         if (s4 < sigref - DZ_MIN_KBP) and (s4 > -1.0 + DZ_MIN_KBP):
             kbed += 1
             if kbed <= kb - 1:

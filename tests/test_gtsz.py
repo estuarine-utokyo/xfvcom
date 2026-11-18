@@ -430,3 +430,86 @@ def test_rx0_and_summary():
     assert 0.0 <= summ.killed_waste <= 1.0
     assert summ.href_min is not None
     assert "KBP" in summ.as_text()
+
+
+# ---> jsasaki 2026-11-18: GTSZ ZMIN (s5; TB-FVCOM report 20261109 section 54.2)
+def _zmin_spec(zmin=0.0):
+    zl = (-2.0, -5.0, -8.45, -12.4175, -16.9801, -22.2271)
+    return GtszSpec(
+        kb=12,
+        base=1,
+        k1=5,
+        k2=12,
+        nz=len(zl),
+        zlev=zl,
+        mask=True,
+        sadapt=True,
+        smax=0.005,
+        zmin=zmin,
+    )
+
+
+def test_zmin_off_is_identical():
+    from xfvcom.grid.gtsz import build_column_sadapt
+
+    def old(H, href, spec):  # the column rule before ZMIN (verbatim statements)
+        kb, k1 = spec.kb, spec.k1
+        sband = sband_reshape(kb, k1, spec.base, p1=spec.p1, l1=spec.l1, l2=spec.l2)
+        z = np.empty(kb)
+        sigref = max(-href / H, -1.0 + kb * 1e-6)
+        z[:k1] = sigref * sband[:k1]
+        kbed = k1
+        for zj in spec.zlev:
+            s4 = zj / H
+            if (s4 < sigref - DZ_MIN_KBP) and (s4 > -1.0 + DZ_MIN_KBP):
+                kbed += 1
+                if kbed <= kb - 1:
+                    z[kbed - 1] = s4
+        for k in range(kbed + 1, kb + 1):
+            z[k - 1] = -1.0 + (kb - k) * 1e-6
+        z[0], z[kb - 1] = 0.0, -1.0
+        return z
+
+    rng = np.random.default_rng(1)
+    for _ in range(500):
+        H = float(rng.uniform(1.0, 30.0))
+        href = float(H - rng.uniform(0.0, H * 0.9))
+        a = build_column_sadapt(H, href, _zmin_spec(0.0))
+        assert np.array_equal(a, old(H, href, _zmin_spec(0.0)))
+
+
+def test_zmin_snaps_and_merges():
+    from xfvcom.grid.gtsz import build_column_sadapt
+
+    # H - H_ref = 5 mm, local spacing at 12.84 m = 3.9675 m: the band reaches the bed
+    z0 = build_column_sadapt(12.84, 12.835, _zmin_spec(0.0))
+    z2 = build_column_sadapt(12.84, 12.835, _zmin_spec(0.2))
+    k0 = compute_kbp(z0[None, :])[0]
+    k2 = compute_kbp(z2[None, :])[0]
+    assert (z0[k0 - 1] - z0[k0]) * 12.84 < 0.01  # a 5 mm sliver without the rule
+    assert k0 == 5 and k2 == 4 and z2[4] == pytest.approx(-1.0 + 12 * 1e-6, abs=1e-12)
+    # a z-level 1 cm above the bed is merged into the layer above
+    z0 = build_column_sadapt(8.46, 2.0, _zmin_spec(0.0))
+    z2 = build_column_sadapt(8.46, 2.0, _zmin_spec(0.2))
+    assert compute_kbp(z2[None, :])[0] == compute_kbp(z0[None, :])[0] - 1
+
+
+def test_zmin_validate_and_sigma_dat(tmp_path):
+    with pytest.raises(ValueError, match="ZMIN"):
+        _zmin_spec(-0.1).validate()
+    with pytest.raises(ValueError, match="ZMIN"):
+        GtszSpec(
+            **{**_zmin_spec(0.2).__dict__, "mask": False, "sadapt": False}
+        ).validate()
+    p = tmp_path / "sigma.dat"
+    write_sigma_dat(p, _zmin_spec(0.2))
+    assert "GTSZ ZMIN = 0.2" in p.read_text()
+    assert read_sigma_dat(p).gtsz.zmin == 0.2
+    write_sigma_dat(p, _zmin_spec(0.0))
+    assert "ZMIN" not in p.read_text()
+    assert read_sigma_dat(p).gtsz.zmin == 0.0
+    p.write_text(p.read_text() + "GTSZ ZMIN = 1\n")  # integer form, as FVCOM's re-scan
+    assert read_sigma_dat(p).gtsz.zmin == 1.0
+
+
+# <--- jsasaki 2026-11-18
